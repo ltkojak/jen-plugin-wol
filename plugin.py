@@ -203,10 +203,10 @@ def _get_db():
     return get_jen_db()
 
 
-def _get_kea_db():
-    from jen.plugin_api import get_kea_db
+def _reservations4():
+    from jen.plugin_api import reservations4
 
-    return get_kea_db()
+    return reservations4()
 
 
 def _subnet_map():
@@ -603,31 +603,20 @@ def _candidate_hosts():
     """Reservations across the caller's subnets, for the Add Favorite picker (a global
     reservation belongs to no subnet, so it is for unrestricted callers)."""
     out = []
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            cur.execute(
-                "SELECT inet_ntoa(ipv4_address) AS ip, hostname, HEX(dhcp_identifier) AS ident_hex, "
-                "dhcp_identifier_type AS ident_type, dhcp4_subnet_id AS subnet_id FROM hosts "
-                "WHERE ipv4_address IS NOT NULL AND ipv4_address > 0"
-            )
-            for row in cur.fetchall():
-                if not row["ip"] or row.get("ident_type") != 0 or not row.get("ident_hex"):
-                    continue
-                sid = row.get("subnet_id") or None
-                if not _can(sid):
-                    continue
-                hex_mac = row["ident_hex"]
-                if len(hex_mac) != 12:
-                    continue
-                mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2)).lower()
-                out.append({"mac": mac, "ip": row["ip"], "label": row.get("hostname") or "", "subnet_id": sid})
+        for row in _reservations4():
+            if not row["ip"] or row.get("ident_type") != 0 or not row.get("ident_hex"):
+                continue
+            sid = row["subnet_id"]
+            if not _can(sid):
+                continue
+            hex_mac = row["ident_hex"]
+            if len(hex_mac) != 12:
+                continue
+            mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2)).lower()
+            out.append({"mac": mac, "ip": row["ip"], "label": row.get("hostname") or "", "subnet_id": sid})
     except Exception as e:
         logger.warning(f"Wake & Actions: candidate hosts failed: {e}")
-    finally:
-        if kdb:
-            kdb.close()
     return out
 
 

@@ -1,5 +1,11 @@
 # Wake & Actions Plugin — Changelog
 
+## [1.3.0] - 2026-12-05
+
+Wake & Actions reads Kea's reservations through Jen. From this version the Save Host picker no longer reads Kea's MySQL `hosts` table itself; it asks Jen (7.3.0) for the reservations, so it works where Kea keeps them in PostgreSQL, in a lease file setup or in its configuration file. On a MySQL install the picker also offers reservations that are kept in Kea's configuration file. `requires_jen` is now 7.3.0, because the plugin needs the reservation reader that Jen 7.3.0 adds, and the manifest says which Kea stores the plugin works with (`kea_stores`). `plugin_api` (3) is unchanged and there is no migration.
+
+Nothing a wake does, stores or sends changes. The picker still offers a reservation only when it has an address and a hardware address, still leaves out another subnet's hosts for a scoped admin, and still offers a global reservation to an unrestricted admin only. When Jen cannot read the reservations, the picker still goes on without them, as before, and Jen's log says so.
+
 ## [1.2.1] - 2026-11-22
 
 Two answers of a wake are corrected, the hosts saved on the page are called saved hosts, and an empty page shows its first steps. From the executing pass on Jen 7.2.0-beta.5 (BH4, BH5, BH8) and the look over its pages (V31, V52 and addition 11 of that review). `requires_jen` (5.68.0) and `plugin_api` (3) are unchanged. No migration; routes, endpoint names, audit actions and the API's fields are unchanged.

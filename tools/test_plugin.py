@@ -145,6 +145,7 @@ def _stub_jen_plugin_api():
     plugin_api.register_investigation_provider = lambda *a, **k: INVESTIGATION_CALLS.append((a, k))
     plugin_api.api_key_required = api_key_required
     plugin_api.normalize_mac = _stub_normalize_mac
+    plugin_api.reservations4 = list
     _install_gate_api(plugin_api)
     jen_pkg.plugin_api = plugin_api
     sys.modules["jen"] = jen_pkg
@@ -1869,6 +1870,61 @@ def main():
         "index.html: every button that opens the dialog is bound through data-wol-open",
     )
     check(not re.search(r"@media\s*\(", page), "index.html: no width rule without screen")
+
+    # ── Q271: the plugin reads Kea through Jen, never through Kea's database ─
+    _src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
+    check(
+        not any(w in _src for w in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4")),
+        "source: the plugin names none of lease4, FROM hosts, get_kea_db, ACTIVE_LEASE4",
+    )
+
+    def _res(**kw):
+        row = {"ip": "10.1.0.5", "hostname": "h", "ident_hex": "AABBCCDDEE01", "ident_type": 0, "subnet_id": 1}
+        row.update(kw)
+        return row
+
+    saved_can, saved_res = p._can, getattr(p, "_reservations4", None)
+    p._can = lambda sid: sid == 1
+    p._reservations4 = lambda: [
+        _res(),
+        _res(ip="", hostname="noaddr"),
+        _res(ident_type=1, hostname="duid"),
+        _res(ident_hex="", hostname="nohex"),
+        _res(ident_hex="AABBCCDDEE", hostname="short"),
+        _res(subnet_id=2, hostname="theirs"),
+        _res(subnet_id=None, hostname="global"),
+    ]
+    got = [c["label"] for c in p._candidate_hosts()]
+    check(
+        got == ["h"],
+        f"_candidate_hosts: dropped no address, non-MAC type, no or short identifier, other and global subnet; kept the MAC one (got {got})",
+    )
+    check(
+        p._candidate_hosts()[0]["mac"] == "aa:bb:cc:dd:ee:01" and p._candidate_hosts()[0]["subnet_id"] == 1,
+        "_candidate_hosts: the kept row's MAC is lower-case with colons and its subnet is carried",
+    )
+    p._can = lambda sid: True
+    got = [c["label"] for c in p._candidate_hosts()]
+    check(
+        "global" in got and "theirs" in got,
+        f"_candidate_hosts: an unrestricted caller is offered the global reservation too (got {got})",
+    )
+
+    def _boom():
+        raise RuntimeError("Kea's database is away")
+
+    p._reservations4 = _boom
+    try:
+        got = p._candidate_hosts()
+        check(
+            got == [],
+            f"_candidate_hosts: a reservation read that raises gives the empty answer, never a crash (got {got})",
+        )
+    except Exception as e:
+        check(False, f"_candidate_hosts: a reservation read that raises must not crash (got {e!r})")
+    p._can = saved_can
+    if saved_res is not None:
+        p._reservations4 = saved_res
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")
