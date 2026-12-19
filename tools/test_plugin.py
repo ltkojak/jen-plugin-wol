@@ -1926,6 +1926,139 @@ def main():
     if saved_res is not None:
         p._reservations4 = saved_res
 
+    # ── 1.3.1 (BV12): a picker that is empty because the read could not be made says why ────────────────────────────
+    class _StoreSaid(Exception):
+        """What Jen's store raises: an error that carries a sentence made to be shown."""
+
+        def __init__(self, sentence):
+            super().__init__(sentence)
+            self.sentence = sentence
+
+    def _reads(rows=None, error=None):
+        def _read():
+            if error is not None:
+                raise error
+            return rows
+
+        return _read
+
+    saved_can, saved_res = p._can, getattr(p, "_reservations4", None)
+    p._can = lambda sid: True
+    p._reservations4 = _reads(
+        error=_StoreSaid("Kea (kea-1) did not answer when Jen asked it for its leases: timed out")
+    )
+    got, unread = p._candidates()
+    check(got == [], "_candidates: a read that raised gives no host")
+    check(
+        unread.startswith("Kea (kea-1) did not answer when Jen asked it for its leases: timed out.")
+        and unread.endswith("A hardware address can still be typed."),
+        f"_candidates: the store's own sentence leads, a full stop is added and the typed address is mentioned (got {unread!r})",
+    )
+    p._reservations4 = _reads(error=_StoreSaid("IPv6 is off in Jen."))
+    check(
+        p._candidates()[1].startswith("IPv6 is off in Jen. The list below"),
+        "_candidates: a sentence that already ends in a full stop gets no second one",
+    )
+    p._reservations4 = _reads(error=RuntimeError("Access denied for user 'jen'@'10.9.9.9' marker-bv12"))
+    got, unread = p._candidates()
+    check(
+        "marker-bv12" not in unread and "Access denied" not in unread and "details are in Jen's log" in unread,
+        f"_candidates: an error with no sentence of its own never has its text shown (got {unread!r})",
+    )
+    p._reservations4 = _reads(error=_StoreSaid(""))
+    check(
+        "details are in Jen's log" in p._candidates()[1],
+        "_candidates: an empty sentence is the fixed one",
+    )
+    p._reservations4 = _reads(error=_StoreSaid("a" * 900))
+    check(len(p._candidates()[1]) < 600, "_candidates: a very long sentence is cut")
+    p._reservations4 = _reads(rows=[])
+    check(
+        p._candidates() == ([], ""),
+        "_candidates: a store that answered with none says nothing (an empty list, no sentence)",
+    )
+    p._reservations4 = _reads(rows=[_res()])
+    got, unread = p._candidates()
+    check(
+        [c["label"] for c in got] == ["h"] and unread == "",
+        f"_candidates: a store that answered gives its hosts and no sentence (got {got}, {unread!r})",
+    )
+
+    # the page: an admin gets the sentence, a viewer's page never reads Kea, and `candidates_unread` is empty when the read worked
+    p._favorite_rows = list
+    p._subnet_map = dict
+    p.render_template = lambda name, **kw: kw
+    p._reservations4 = _reads(error=_StoreSaid("kea-dhcp6 (kea-1) did not answer."))
+    sys.modules["flask_login"].current_user.role = "admin"
+    shown = p.index()
+    check(
+        shown["candidates"] == [] and shown["candidates_unread"].startswith("kea-dhcp6 (kea-1) did not answer."),
+        "index: an admin's page carries the sentence of a read that failed",
+    )
+    p._reservations4 = _reads(rows=[_res()])
+    shown = p.index()
+    check(
+        shown["candidates_unread"] == "" and len(shown["candidates"]) == 1,
+        "index: a read that worked carries no sentence",
+    )
+    p._reservations4 = _reads(error=_StoreSaid("must not be read for a viewer"))
+    sys.modules["flask_login"].current_user.role = "viewer"
+    shown = p.index()
+    check(
+        shown["candidates"] == [] and shown["candidates_unread"] == "",
+        "index: a viewer's page never asks Kea for reservations and carries no sentence",
+    )
+    sys.modules["flask_login"].current_user.role = "admin"
+
+    # the template: the sentence is printed under the MAC field when there is one, escaped, and the page is byte for byte the
+    # old one when there is none (rendered with jinja2, the same engine Jen's pages use)
+    from jinja2 import DictLoader, Environment
+
+    _tpl = pathlib.Path(ROOT, "templates", "wol", "index.html").read_text(encoding="utf-8")
+
+    def _render(source, **ctx):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "base.html": "{% block content %}{% endblock %}",
+                    "_investigate.html": "{% macro investigate_link(a, b) %}{% endmacro %}",
+                    "wol.html": source,
+                }
+            ),
+            autoescape=True,
+        )
+        env.globals.update(icon=lambda *a, **k: "", csrf_token=lambda: "t", csp_nonce="n")
+        env.filters["utcfmt"] = str
+        env.globals["url_for"] = lambda endpoint, **k: "/x/" + endpoint
+        base = {"rows": [], "candidates": [], "is_admin": True}
+        base.update(ctx)
+        return env.get_template("wol.html").render(**base)
+
+    said = "Kea (kea-1) did not answer <b>now</b>. The list below leaves out Kea's reservations."
+    with_note = _render(_tpl, candidates_unread=said)
+    check(
+        "&lt;b&gt;now&lt;/b&gt;" in with_note
+        and "<b>now</b>" not in with_note
+        and 'data-wol-note="candidates-unread"' in with_note,
+        "index.html: the sentence is printed once, escaped, under the MAC field",
+    )
+    check(with_note.count("candidates-unread") == 1, "index.html: the sentence is printed once")
+    span = re.search(r"\{% if candidates_unread %\}.*?\{% endif %\}", _tpl, re.S)
+    check(span is not None, "index.html: the note is one {% if candidates_unread %} span")
+    without = _tpl.replace(span.group(0), "")
+    for cands in ([], [{"mac": "aa:bb:cc:dd:ee:01", "ip": "10.1.0.5", "label": "h", "subnet_id": 1}]):
+        check(
+            _render(_tpl, candidates=cands, candidates_unread="") == _render(without, candidates=cands),
+            f"index.html: with no sentence the page is byte for byte the page without the note ({len(cands)} candidates)",
+        )
+    check(
+        "candidates-unread" not in _render(_tpl, is_admin=False, candidates_unread=""),
+        "index.html: a viewer's page has no note",
+    )
+    p._can = saved_can
+    if saved_res is not None:
+        p._reservations4 = saved_res
+
     if failures:
         print(f"\n{len(failures)} check(s) failed")
         return 1

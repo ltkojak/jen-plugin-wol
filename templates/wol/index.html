@@ -111,7 +111,8 @@
                 {% for c in candidates %}
                 <option value="{{ c.mac }}">{{ c.label or c.mac }}</option>
                 {% endfor %}
-            </datalist>
+            </datalist>{% if candidates_unread %}
+            <div class="form-hint" data-wol-note="candidates-unread">{{ candidates_unread }}</div>{% endif %}
         </div>
         <div class="form-group">
             <label>Label <span class="small muted">(optional)</span></label>

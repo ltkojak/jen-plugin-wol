@@ -599,10 +599,25 @@ def _favorite_rows():
             db.close()
 
 
-def _candidate_hosts():
-    """Reservations across the caller's subnets, for the Add Favorite picker (a global
-    reservation belongs to no subnet, so it is for unrestricted callers)."""
+def unread_sentence(error):
+    """(v1.3.1, BV12) The words a picker gives when its read could not be made. Jen's store raises an error that carries a `sentence`
+    made to be shown (never a credential, never a driver's own text): that sentence is used. Any other error says only that Jen could
+    not read them. The exception's own text is never shown; it is in Jen's log."""
+    said = getattr(error, "sentence", None)
+    said = " ".join(said.split())[:400] if isinstance(said, str) else ""
+    if not said:
+        said = "Jen could not read Kea's reservations; the details are in Jen's log."
+    if said[-1] not in ".!?":
+        said += "."
+    return said + " The list below leaves out Kea's reservations. A hardware address can still be typed."
+
+
+def _candidates():
+    """(v1.3.1, BV12) `(hosts, unread)`: the hosts `_candidate_hosts` lists, and the sentence that says why Kea's reservations are
+    missing from them when they could not be read ("" when they were). An empty picker used to look the same whether Kea has no
+    reservations or Jen could not ask."""
     out = []
+    unread = ""
     try:
         for row in _reservations4():
             if not row["ip"] or row.get("ident_type") != 0 or not row.get("ident_hex"):
@@ -617,7 +632,14 @@ def _candidate_hosts():
             out.append({"mac": mac, "ip": row["ip"], "label": row.get("hostname") or "", "subnet_id": sid})
     except Exception as e:
         logger.warning(f"Wake & Actions: candidate hosts failed: {e}")
-    return out
+        unread = unread_sentence(e)
+    return out, unread
+
+
+def _candidate_hosts():
+    """Reservations across the caller's subnets, for the Add Favorite picker (a global
+    reservation belongs to no subnet, so it is for unrestricted callers)."""
+    return _candidates()[0]
 
 
 LOOKUP_REFUSAL = "Could not check the existing record — nothing was changed."
@@ -723,10 +745,12 @@ def index():
         r["subnet_name"] = subnet_map.get(sid, {}).get("name", "") if sid else "—"
         r["now_in"] = _where_now(r["mac"], sid, subnet_map)
         r["has_secureon"] = bool(r.get("secureon"))
+    candidates, candidates_unread = _candidates() if admin else ([], "")
     return render_template(
         "wol/index.html",
         rows=rows,
-        candidates=_candidate_hosts() if admin else [],
+        candidates=candidates,
+        candidates_unread=candidates_unread,
         is_admin=admin,
     )
 

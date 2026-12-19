@@ -1,5 +1,17 @@
 # Wake & Actions Plugin — Changelog
 
+## [1.3.1] - 2026-12-19
+
+The Save Host picker says why it is empty when Jen could not read Kea's reservations (BV12). `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged, and there is no migration.
+
+### Fixed: an empty picker that Jen could not fill says so
+
+The Save Host dialog suggests the hardware addresses of Kea's reservations as you type. When Jen could not read them (Kea did not answer, its reservation commands are not loaded, or a database was away), 1.3.0 logged one line and showed an empty list, the same list an install with no reservations shows. A person could not tell a Kea with nothing reserved from a Jen that could not ask.
+
+The dialog now prints one sentence under the MAC address field when the read failed. It is the sentence Jen's store gave for that failure, followed by a short line saying the list leaves out Kea's reservations and that a hardware address can still be typed. When the error carries no such sentence (the database driver's own errors, for one), the sentence says only that Jen could not read the reservations and that the details are in Jen's log; the error's own text is never printed on the page. When the read worked, the dialog is exactly what it was, byte for byte, with or without reservations.
+
+Nothing a wake does, stores or sends changes.
+
 ## [1.3.0] - 2026-12-05
 
 Wake & Actions reads Kea's reservations through Jen. From this version the Save Host picker no longer reads Kea's MySQL `hosts` table itself; it asks Jen (7.3.0) for the reservations, so it works where Kea keeps them in PostgreSQL, in a lease file setup or in its configuration file. On a MySQL install the picker also offers reservations that are kept in Kea's configuration file. `requires_jen` is now 7.3.0, because the plugin needs the reservation reader that Jen 7.3.0 adds, and the manifest says which Kea stores the plugin works with (`kea_stores`). `plugin_api` (3) is unchanged and there is no migration.
