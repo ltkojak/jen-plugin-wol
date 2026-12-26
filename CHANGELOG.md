@@ -1,5 +1,13 @@
 # Wake & Actions Plugin — Changelog
 
+## [1.4.1] - 2026-12-26
+
+A patch release. `requires_jen` (7.4.0) and `plugin_api` (3) are unchanged, and there is no migration.
+
+### Fixed: a wake that was sent was called "Could not send"
+
+A wake goes to the subnet's directed broadcast and to 255.255.255.255. On a Jen host with no default route the second address cannot be sent to ("Network is unreachable"), and the failure was reported for the whole wake, although the first packet had already left: the page said it could not be sent, the API answered 500, and there was no audit row and no "last woken" time. The wake now counts as sent when the subnet's directed broadcast left, and the API's `targets` lists the addresses the packet went to. A wake whose directed broadcast itself cannot be sent, or one with no subnet whose only address is 255.255.255.255, is still reported as not sent.
+
 ## [1.4.0] - 2026-12-25
 
 Wake & Actions lists what kea-dhcp6 knows and says plainly what a wake is. It needs Jen 7.4.0 (`requires_jen`), where a plugin can read kea-dhcp6's reservations; `plugin_api` (3) is unchanged and there is no migration. With IPv6 off in Jen nothing changes: the page is byte for byte the page of 1.3.1 and kea-dhcp6 is never asked.

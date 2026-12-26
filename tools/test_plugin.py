@@ -1474,6 +1474,43 @@ def main():
             sendto == limited_only, f"_send_wake: with no subnet only the limited broadcast is targeted (got {sendto})"
         )
 
+        # ── 1.4.1 (Q286 LA): a host with no default route cannot send to 255.255.255.255 ──
+        class _NoDefaultRoute(_RecordingSock):
+            def sendto(self, packet, addr):
+                if addr[0] == "255.255.255.255":
+                    raise OSError(101, "Network is unreachable")
+                super().sendto(packet, addr)
+
+        class _NoRouteAtAll(_RecordingSock):
+            def sendto(self, packet, addr):
+                raise OSError(101, "Network is unreachable")
+
+        normal = p.socket.socket
+        p.socket.socket = lambda *a: _NoDefaultRoute()
+        reset()
+        check(
+            p._send_wake(mac1, "10.1.0.0/24", None) == {"10.1.0.255"} and sendto == [(("10.1.0.255", 9), 102)],
+            f"_send_wake (LA): the directed broadcast left, so the wake is sent without a default route (got {sendto})",
+        )
+        reset()
+        row_wake()
+        check(
+            flashes == [(f"Wake packet sent to {mac1}.", "success")] and len(sent_audits()) == 1,
+            f"wake_from_row (LA): sent and audited, never 'Could not send' (got {flashes})",
+        )
+        for socket_class, cidr, what in (
+            (_NoDefaultRoute, None, "no subnet: 255.255.255.255 was the only address"),
+            (_NoRouteAtAll, "10.1.0.0/24", "the directed broadcast could not leave either"),
+        ):
+            p.socket.socket = lambda *a, c=socket_class: c()
+            try:
+                p._send_wake(mac1, cidr, None)
+                raised = False
+            except OSError:
+                raised = True
+            check(raised, f"_send_wake (LA): still not sent when {what}")
+        p.socket.socket = normal
+
         # ── WOL-1 and WOL-2: the three on-link answers, through the real routes ──
         ctx_answer["value"] = jen_has("10.1.0.2")
         reset()
@@ -2413,10 +2450,10 @@ def main():
 
     manifest = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     check(
-        manifest["version"] == "1.4.0"
+        manifest["version"] == "1.4.1"
         and manifest["requires_jen"] == "7.4.0"
         and [m["version"] for m in manifest["db_migrations"]] == [1, 2],
-        f"manifest: 1.4.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds no migration (got {manifest['version']}, {manifest['requires_jen']})",
+        f"manifest: 1.4.1 needs Jen 7.4.0 (it imports the IPv6 names) and adds no migration (got {manifest['version']}, {manifest['requires_jen']})",
     )
 
     if failures:

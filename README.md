@@ -10,7 +10,7 @@ Wake-on-LAN from any Lease, Reservation, or Device row in [Jen](https://github.c
 
 ## How a wake packet is sent
 
-A standard 102-byte Wake-on-LAN magic packet (six `0xFF` bytes, then the target MAC repeated 16 times), with an optional 4- or 6-byte SecureOn password appended, is sent over a broadcast UDP socket to port 9 at **both** the target subnet's own directed broadcast address (computed from its CIDR) and the limited broadcast address `255.255.255.255`. Jen is usually on the same L2 network as its subnets, where either address works; if a target is on a *different* L2, the router between them must be explicitly configured to forward directed broadcasts — this plugin cannot make that work by itself, and most home routers don't do it by default.
+A standard 102-byte Wake-on-LAN magic packet (six `0xFF` bytes, then the target MAC repeated 16 times), with an optional 4- or 6-byte SecureOn password appended, is sent over a broadcast UDP socket to port 9 at **both** the target subnet's own directed broadcast address (computed from its CIDR) and the limited broadcast address `255.255.255.255`. A Jen host with no default route cannot send to the second one; the wake is still sent, to the first (since 1.4.1). Jen is usually on the same L2 network as its subnets, where either address works; if a target is on a *different* L2, the router between them must be explicitly configured to forward directed broadcasts — this plugin cannot make that work by itself, and most home routers don't do it by default.
 
 ## When the host is on another subnet or Jen runs in Docker
 

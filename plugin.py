@@ -539,17 +539,30 @@ def _send_wake(mac, subnet_cidr, secureon):
     """Impure: builds and sends the magic packet at both the target's
     directed broadcast (when `subnet_cidr` resolves to one) and the
     limited broadcast address. Raises ValueError on a bad mac/secureon
-    rather than sending anything malformed."""
+    rather than sending anything malformed.
+
+    Returns the set of addresses the packet left for. The directed broadcast, when there is one, is what reaches the
+    target, so its failure raises. A Jen host with no default route cannot send to 255.255.255.255 at all (1.4.1): that
+    failure raises only when it was the one address, and is logged when the directed broadcast already left."""
     packet = build_magic_packet(mac, secureon)
     if packet is None:
         raise ValueError(f"invalid MAC {mac!r}")
+    sent = set()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        for target in wake_targets(subnet_cidr):
-            sock.sendto(packet, (target, _WOL_PORT))
+        for target in sorted(wake_targets(subnet_cidr), key=lambda t: t == "255.255.255.255"):  # the directed one first
+            try:
+                sock.sendto(packet, (target, _WOL_PORT))
+            except OSError as e:
+                if target != "255.255.255.255" or not sent:
+                    raise
+                logger.info(f"Wake & Actions: the limited broadcast could not be sent for {mac}: {type(e).__name__}")
+                continue
+            sent.add(target)
     finally:
         sock.close()
+    return sent
 
 
 def _decode_secureon(stored):
@@ -614,7 +627,7 @@ def _wake_mac(mac, subnet_id, secureon_raw, actor, stamp=False, *, via, key_name
             legacy_plain = secureon_raw
     cidr = _subnet_map().get(subnet_id, {}).get("cidr") if subnet_id is not None else None
     try:
-        _send_wake(mac, cidr, secureon)
+        left = _send_wake(mac, cidr, secureon)
     except Exception as e:
         logger.error(f"Wake & Actions: could not send the wake packet for {mac}: {e}")
         return False, "Could not send the wake packet; the details are in Jen's log.", None
@@ -647,7 +660,7 @@ def _wake_mac(mac, subnet_id, secureon_raw, actor, stamp=False, *, via, key_name
         logger.warning(f"Wake & Actions: could not emit sent event: {e}")
     sent = {
         "on_link": on_link,
-        "targets": sorted(wake_targets(cidr)),
+        "targets": sorted(left or wake_targets(cidr)),
         "broadcast": directed_broadcast(cidr) if cidr else None,
     }
     return True, "", sent
