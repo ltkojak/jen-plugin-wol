@@ -10,7 +10,11 @@
 .wol-modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:500;align-items:center;justify-content:center}
 .wol-dialog{width:min(440px,94vw);max-height:90vh;overflow-y:auto}
 /* v1.2.1 - the header's text gives way before the button does, so the button stays at the right at tablet width */
-.wol-head-text{flex:1 1 320px;min-width:0}
+.wol-head-text{flex:1 1 320px;min-width:0}{% if ipv6_enabled %}
+/* v1.4.0 - the card of the hosts kea-dhcp6 knows, drawn only while IPv6 is on in Jen */
+.wol-card-head{padding:14px 16px 6px}
+.wol-card-head h3{font-size:15px;margin-bottom:4px}
+.wol-pad{padding:0 16px 14px}{% endif %}
 {% if not rows %}
 /* v1.2.1 - the card of first steps, shown in place of an empty table */
 .first-run h3{font-size:15px;margin-bottom:12px}
@@ -32,7 +36,60 @@
 </div>
 
 {% if ipv6_enabled %}
-<div class="alert alert-info">{{ icon("info") }} Wake & Actions targets IPv4 addresses only.</div>
+<div class="alert alert-info" data-wol-note="layer2">{{ icon("info") }} Wake-on-LAN is a layer 2 broadcast. The magic packet carries the device's hardware address and is the same packet whatever addresses the device has, IPv4 or IPv6. Jen sends it by IPv4 broadcast, as it always has: no IPv6 packet is sent. A device kea-dhcp6 knows by a hardware address can be woken; one it knows only by DUID cannot, because a DUID is not a hardware address.</div>
+{% if v6 is defined and v6 is not none %}
+{# v1.4.0 - the hosts kea-dhcp6 has a reservation for, while IPv6 is on in Jen: wake candidates, and the ones that cannot be woken with the reason #}
+<div class="card wol-card-flush" data-wol-card="kea-dhcp6">
+<div class="wol-card-head"><h3>{{ icon("zap") }} Known from kea-dhcp6</h3>
+<p class="small muted">Reservations of kea-dhcp6 in the IPv6 subnets you can see. A wake of one of them is the same magic packet, sent on the IPv4 subnet its IPv6 subnet is paired with.</p></div>
+{% if v6.unread %}<div class="form-hint wol-pad" data-wol-note="candidates6-unread">{{ v6.unread }}</div>
+{% elif not v6.wakeable and not v6.not_wakeable %}<div class="form-hint wol-pad" data-wol-note="candidates6-none">kea-dhcp6 has no reservation in the IPv6 subnets you can see.</div>
+{% else %}
+<div class="table-wrap">
+<table class="rowlist">
+    <thead><tr>
+        <th>Host</th>
+        <th>IPv6 reservation</th>
+        <th>IPv6 subnet</th>
+        <th>Wake</th>
+        <th></th>
+    </tr></thead>
+    <tbody>
+    {% for r in v6.wakeable %}
+    <tr data-wol-row6="wakeable">
+        <td data-m="primary">{{ r.label or r.mac }}{% if r.label %} <span class="small muted mono">({{ r.mac }})</span>{% endif %}</td>
+        <td data-m="third" class="small mono">{{ r.addresses | join(", ") or "—" }}</td>
+        <td data-m="hide">{{ r.subnets | join(", ") or "—" }}</td>
+        <td data-m="hide" class="small">{% if r.can_wake %}By its hardware address{% else %}<span class="muted">{{ wake_needs_pair }}</span>{% endif %}</td>
+        <td data-m="trailing">
+            <div class="flex gap-1 items-center">
+                {{ investigate_link(r.mac, "icon") }}
+                {% if r.can_wake %}
+                <form method="POST" action="{{ url_for('wol.wake_from_row', mac=r.mac) }}" class="contents"
+                      data-confirm="Send a wake packet to {{ r.label or r.mac }}?">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-primary" title="Wake" aria-label="Wake">{{ icon("zap") }}</button>
+                </form>
+                {% endif %}
+            </div>
+        </td>
+    </tr>
+    {% endfor %}
+    {% for r in v6.not_wakeable %}
+    <tr data-wol-row6="not-wakeable">
+        <td data-m="primary">{{ r.label or r.identifier }}{% if r.label %} <span class="small muted mono">({{ r.kind }} {{ r.identifier }})</span>{% endif %}</td>
+        <td data-m="third" class="small mono">{{ r.addresses | join(", ") or "—" }}</td>
+        <td data-m="hide">{{ r.subnet or "—" }}</td>
+        <td data-m="hide" class="small muted">Not wakeable. {{ r.reason }}</td>
+        <td data-m="trailing"><div class="flex gap-1 items-center">{{ investigate_link(r.identifier, "icon") }}</div></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endif %}
+</div>
+{% endif %}
 {% endif %}
 
 {% if not rows %}

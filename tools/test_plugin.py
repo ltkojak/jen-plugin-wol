@@ -146,6 +146,11 @@ def _stub_jen_plugin_api():
     plugin_api.api_key_required = api_key_required
     plugin_api.normalize_mac = _stub_normalize_mac
     plugin_api.reservations4 = list
+    # 1.4.0 - the IPv6 names the plugin imports lazily; IPv6 is off unless a check turns it on
+    plugin_api.ipv6_enabled = lambda: False
+    plugin_api.reservations6 = list
+    plugin_api.subnet6_map = dict
+    plugin_api.can_access_subnet6 = lambda subnet6_id: True
     _install_gate_api(plugin_api)
     jen_pkg.plugin_api = plugin_api
     sys.modules["jen"] = jen_pkg
@@ -175,6 +180,9 @@ def check(cond, msg):
 
 def main():
     p = load_plugin()
+    # 1.4.0 - every check written before it runs with IPv6 off in Jen (several install a plugin API of their own, without the
+    # IPv6 names); the 1.4.0 checks at the end run the real `_ipv6_on` on a copy of their own
+    p._ipv6_on = lambda: False
 
     # ── MAC normalization ────────────────────────────────────────────────────
     _stub_jen_plugin_api()
@@ -1778,8 +1786,10 @@ def main():
     readme = pathlib.Path(ROOT, "README.md").read_text(encoding="utf-8")
     page_words = re.sub(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", "", page, flags=re.S)
     check(
-        not re.search("favorite", page_words, re.I) and page.count("url_for('wol.") == 3,
-        "index.html (V31): the word favorite is left only in the three endpoint names the forms post to",
+        not re.search("favorite", page_words, re.I)
+        and sorted(re.findall(r"url_for\('wol\.(\w+)'", page))
+        == ["add_favorite", "delete_favorite", "wake_favorite", "wake_from_row"],
+        "index.html (V31): the word favorite is left only in the three endpoint names the forms post to (1.4.0: a fourth form posts to wake_from_row)",
     )
     flash_texts = [re.sub(r"\{[^}]*\}?", "", text) for text in re.findall(r'flash\(\s*f?"([^"]*)"', source)]
     sentences = flash_texts + [
@@ -2058,6 +2068,356 @@ def main():
     p._can = saved_can
     if saved_res is not None:
         p._reservations4 = saved_res
+
+    # ── 1.4.0: the hosts kea-dhcp6 knows, as wake candidates ─────────────────────────────────────────────────────────────
+    x = load_plugin()
+    _stub_jen_plugin_api()
+    api6 = sys.modules["jen.plugin_api"]
+    SUBNETS6 = {
+        10: {"name": "lan6", "cidr": "2001:db8:1::/64", "paired_subnet4_id": 1},
+        20: {"name": "", "cidr": "2001:db8:2::/64", "paired_subnet4_id": None},
+        30: {"name": "guest6", "cidr": "2001:db8:3::/64", "paired_subnet4_id": 2},
+    }
+
+    def _res6(**kw):
+        row = {
+            "addresses": ("2001:0db8:0001:0000:0000:0000:0000:0010",),
+            "prefixes": (),
+            "hostname": "nas",
+            "ident_hex": "AABBCCDDEE01",
+            "ident_type": 0,
+            "subnet_id": 10,
+        }
+        row.update(kw)
+        return row
+
+    RES6 = [
+        _res6(),
+        _res6(subnet_id=30, addresses=("2001:db8:3::10",), prefixes=("2001:DB8:FF00::/56",), hostname="nas-guest"),
+        _res6(
+            ident_hex="000100012345678AAABBCCDDEE02", ident_type=1, hostname="by-duid", addresses=("2001:db8:1::20",)
+        ),
+        _res6(ident_hex="AABB", ident_type=2, hostname="by-circuit", addresses=()),
+        _res6(ident_hex="AABBCCDDEE", ident_type=0, hostname="short", addresses=()),
+        _res6(ident_hex="aabbccddee03", hostname="", subnet_id=20, addresses=("2001:db8:2::30",)),
+        _res6(ident_hex="aabbccddee04", hostname="global", subnet_id=None, addresses=("2001:db8:9::40",)),
+        _res6(ident_hex="aabbccddee05", hostname="unknown-subnet", subnet_id=77, addresses=()),
+    ]
+    check(
+        x.compress6("2001:0DB8:0000:0000:0000:0000:0000:0001") == "2001:db8::1"
+        and x.compress6("2001:DB8:FF00:0::/56") == "2001:db8:ff00::/56"
+        and x.compress6("2001:db8::5/64") == "2001:db8::/64"
+        and x.compress6("not an address") == "not an address"
+        and x.compress6(None) == "",
+        "compress6 (1.4.0): an address and a prefix are compressed and lower case; any text that is neither comes back as it is",
+    )
+    wakeable, not_wakeable = x.ipv6_wake_rows(RES6, SUBNETS6, lambda sid: True)
+    by_mac = {r["mac"]: r for r in wakeable}
+    check(
+        [r["mac"] for r in wakeable]
+        == ["aa:bb:cc:dd:ee:03", "aa:bb:cc:dd:ee:04", "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:05"],
+        f"ipv6_wake_rows: one row for each hardware address, sorted by label then address (got {[r['mac'] for r in wakeable]})",
+    )
+    check(
+        by_mac["aa:bb:cc:dd:ee:01"]
+        == {
+            "mac": "aa:bb:cc:dd:ee:01",
+            "label": "nas",
+            "addresses": ["2001:db8:1::10", "2001:db8:3::10", "2001:db8:ff00::/56"],
+            "subnets": ["lan6", "guest6"],
+            "subnet6_ids": [10, 30],
+            "paired_subnet4_ids": [1, 2],
+        },
+        f"ipv6_wake_rows: a hardware address reserved in two subnets is ONE row with every address, prefix and subnet, compressed (got {by_mac['aa:bb:cc:dd:ee:01']})",
+    )
+    check(
+        by_mac["aa:bb:cc:dd:ee:03"]["subnets"] == ["IPv6 subnet 20"]
+        and by_mac["aa:bb:cc:dd:ee:03"]["paired_subnet4_ids"] == [None]
+        and by_mac["aa:bb:cc:dd:ee:04"]["subnets"] == []
+        and by_mac["aa:bb:cc:dd:ee:04"]["subnet6_ids"] == []
+        and by_mac["aa:bb:cc:dd:ee:05"]["subnets"] == ["IPv6 subnet 77"],
+        "ipv6_wake_rows: a subnet with no name is named by its id, a global reservation has no subnet, an unknown subnet is named by its id",
+    )
+    check(
+        [(r["label"], r["kind"], r["reason"]) for r in not_wakeable]
+        == [
+            ("by-circuit", "circuit-id", x.NOT_WAKEABLE_NO_MAC),
+            ("by-duid", "DUID", x.NOT_WAKEABLE_DUID),
+            ("short", "hardware address", x.NOT_WAKEABLE_NO_MAC),
+        ]
+        and not_wakeable[1]["identifier"] == "00:01:00:01:23:45:67:8a:aa:bb:cc:dd:ee:02"
+        and not_wakeable[1]["addresses"] == ["2001:db8:1::20"]
+        and not_wakeable[1]["subnet"] == "lan6",
+        f"ipv6_wake_rows: a DUID, another identifier and a hardware address that is not six bytes are listed as not wakeable with the reason (got {not_wakeable})",
+    )
+    check(
+        "aa:bb:cc:dd:ee:02" not in by_mac,
+        "ipv6_wake_rows: the Ethernet address inside a DUID is never taken for a hardware address to wake",
+    )
+    scoped, scoped_not = x.ipv6_wake_rows(RES6, SUBNETS6, lambda sid: sid == 30)
+    check(
+        scoped
+        == [
+            {
+                "mac": "aa:bb:cc:dd:ee:01",
+                "label": "nas-guest",
+                "addresses": ["2001:db8:3::10", "2001:db8:ff00::/56"],
+                "subnets": ["guest6"],
+                "subnet6_ids": [30],
+                "paired_subnet4_ids": [2],
+            }
+        ]
+        and scoped_not == [],
+        f"ipv6_wake_rows: a reservation in a subnet the caller may not see gives nothing, not even to a row they can see (got {scoped}, {scoped_not})",
+    )
+    asked_can = []
+    x.ipv6_wake_rows(RES6, SUBNETS6, lambda sid: asked_can.append(sid) or False)
+    check(
+        asked_can == [10, 30, 10, 10, 10, 20, None, 77],
+        f"ipv6_wake_rows: every reservation is judged on its OWN subnet, the global one on None (got {asked_can})",
+    )
+    check(
+        x.ipv6_wake_rows([], SUBNETS6, lambda sid: True) == ([], [])
+        and x.ipv6_wake_rows(None, SUBNETS6, lambda sid: True) == ([], []),
+        "ipv6_wake_rows: no reservation is no row",
+    )
+
+    four = [
+        {"mac": "aa:bb:cc:dd:ee:01", "ip": "10.1.0.5", "label": "nas4", "subnet_id": 1},
+        {"mac": "aa:bb:cc:dd:ee:77", "ip": "10.1.0.7", "label": "only4", "subnet_id": 1},
+    ]
+    merged = x.merge_candidates(four, wakeable)
+    check(
+        merged[0] == dict(four[0], ip6=["2001:db8:1::10", "2001:db8:3::10", "2001:db8:ff00::/56"])
+        and merged[1] == dict(four[1], ip6=[])
+        and [m["mac"] for m in merged].count("aa:bb:cc:dd:ee:01") == 1,
+        f"merge_candidates: a hardware address known from both families is ONE candidate, the IPv4 entry with its IPv6 addresses beside it (got {merged[:2]})",
+    )
+    check(
+        merged[2:]
+        == [
+            {"mac": "aa:bb:cc:dd:ee:03", "ip": "", "label": "", "subnet_id": None, "ip6": ["2001:db8:2::30"]},
+            {"mac": "aa:bb:cc:dd:ee:04", "ip": "", "label": "global", "subnet_id": None, "ip6": ["2001:db8:9::40"]},
+            {"mac": "aa:bb:cc:dd:ee:05", "ip": "", "label": "unknown-subnet", "subnet_id": None, "ip6": []},
+        ],
+        f"merge_candidates: a hardware address only kea-dhcp6 knows is offered with an empty IPv4 address (got {merged[2:]})",
+    )
+    check(
+        "ip6" not in four[0] and x.merge_candidates(four, []) == [dict(c, ip6=[]) for c in four],
+        "merge_candidates: the IPv4 list given is not changed, and with no IPv6 row it is the same hosts",
+    )
+
+    check(
+        x.paired_wake_subnet("AA:BB:CC:DD:EE:01", RES6, SUBNETS6) == 1
+        and x.paired_wake_subnet("aa-bb-cc-dd-ee-01", list(reversed(RES6)), SUBNETS6) == 1,
+        "paired_wake_subnet: the pair of the lowest IPv6 subnet id decides, whatever order kea-dhcp6 listed them in",
+    )
+    check(
+        x.paired_wake_subnet("aa:bb:cc:dd:ee:03", RES6, SUBNETS6) is None
+        and x.paired_wake_subnet("aa:bb:cc:dd:ee:04", RES6, SUBNETS6) is None
+        and x.paired_wake_subnet("aa:bb:cc:dd:ee:05", RES6, SUBNETS6) is None
+        and x.paired_wake_subnet("aa:bb:cc:dd:ee:99", RES6, SUBNETS6) is None
+        and x.paired_wake_subnet("", RES6, SUBNETS6) is None,
+        "paired_wake_subnet: an unpaired subnet, a global reservation, an unknown subnet and an unknown address have no subnet",
+    )
+    check(
+        x.paired_wake_subnet("00:01:00:01:23:45:67:8a:aa:bb:cc:dd:ee:02", RES6, SUBNETS6) is None,
+        "paired_wake_subnet: a reservation by DUID never answers for a hardware address",
+    )
+
+    # the impure half, against the stubbed plugin API: nothing of kea-dhcp6 is asked while IPv6 is off
+    asked6 = []
+    state6 = {"on": False, "rows": RES6, "error": None, "can6": lambda sid: True, "four": {}}
+
+    def _read6():
+        asked6.append("reservations6")
+        if state6["error"] is not None:
+            raise state6["error"]
+        return state6["rows"]
+
+    api6.ipv6_enabled = lambda: state6["on"]
+    api6.reservations6 = _read6
+    api6.subnet6_map = lambda: asked6.append("subnet6_map") or SUBNETS6
+    api6.can_access_subnet6 = lambda sid: asked6.append(("can6", sid)) or state6["can6"](sid)
+    api6.client_subnet_for_mac = lambda mac: state6["four"].get(mac)
+    x._can = lambda sid: True
+    check(
+        x._candidates6() is None and x._paired_subnet_for_mac6("aa:bb:cc:dd:ee:01") is None and asked6 == [],
+        f"_candidates6, _paired_subnet_for_mac6: with IPv6 off in Jen nothing of kea-dhcp6 is asked (got {asked6})",
+    )
+    check(
+        x._current_subnet_for_mac("aa:bb:cc:dd:ee:01") is None and asked6 == [],
+        "_current_subnet_for_mac: with IPv6 off a hardware address Jen's IPv4 side does not know has no subnet, as in 1.3.1",
+    )
+    state6["on"] = True
+    state6["four"] = {"aa:bb:cc:dd:ee:01": 5}
+    check(
+        x._current_subnet_for_mac("aa:bb:cc:dd:ee:01") == 5 and asked6 == [],
+        "_current_subnet_for_mac: where Jen's own precedence answers, kea-dhcp6 is not asked",
+    )
+    state6["four"] = {}
+    check(
+        x._current_subnet_for_mac("aa:bb:cc:dd:ee:01") == 1 and x._current_subnet_for_mac("aa:bb:cc:dd:ee:03") is None,
+        "_current_subnet_for_mac: a hardware address only kea-dhcp6 knows is on the IPv4 subnet its IPv6 subnet is paired with, or on none",
+    )
+    asked6.clear()
+    x._can = lambda sid: sid == 1
+    state6["can6"] = lambda sid: sid in (10, 20)
+    got6 = x._candidates6()
+    check(
+        [(r["mac"], r["can_wake"]) for r in got6["wakeable"]]
+        == [("aa:bb:cc:dd:ee:03", False), ("aa:bb:cc:dd:ee:01", True)]
+        and got6["unread"] == ""
+        and [r["label"] for r in got6["not_wakeable"]] == ["by-circuit", "by-duid", "short"],
+        f"_candidates6: a scoped admin gets the rows of the IPv6 subnets Jen lets them see; one with no pair is listed and cannot be woken (got {got6})",
+    )
+    check(
+        ("can6", 10) in asked6 and ("can6", None) not in asked6 and got6["wakeable"][1]["subnets"] == ["lan6"],
+        "_candidates6: each subnet is judged by Jen's can_access_subnet6, a global reservation by the plugin's own rule for no subnet",
+    )
+    state6["error"] = _StoreSaid("kea-dhcp6 (kea-1) did not answer")
+    got6 = x._candidates6()
+    check(
+        got6
+        == {
+            "wakeable": [],
+            "not_wakeable": [],
+            "unread": "kea-dhcp6 (kea-1) did not answer. The hosts kea-dhcp6 knows are not listed. A hardware address can still be typed.",
+        },
+        f"_candidates6: a read that failed is a sentence, never an empty list that reads as none (got {got6})",
+    )
+    state6["error"] = RuntimeError("Access denied for user 'jen'@'10.9.9.9' marker-q285")
+    got6 = x._candidates6()
+    check(
+        "marker-q285" not in got6["unread"]
+        and got6["unread"].startswith("Jen could not read kea-dhcp6's reservations;"),
+        f"_candidates6: an error with no sentence of its own never has its text shown (got {got6['unread']!r})",
+    )
+    check(
+        x._paired_subnet_for_mac6("aa:bb:cc:dd:ee:01") is None,
+        "_paired_subnet_for_mac6: kea-dhcp6 not answering is no attributable subnet, never a guess",
+    )
+    state6["error"] = None
+
+    # the page: an admin with IPv6 on gets the merged picker and the card's rows; a viewer's page asks kea-dhcp6 nothing
+    x._favorite_rows = list
+    x._subnet_map = dict
+    x.render_template = lambda name, **kw: kw
+    x._reservations4 = lambda: [
+        {"ip": "10.1.0.5", "hostname": "nas4", "ident_hex": "AABBCCDDEE01", "ident_type": 0, "subnet_id": 1}
+    ]
+    sys.modules["flask_login"].current_user.role = "admin"
+    shown = x.index()
+    check(
+        [(c["mac"], c["ip"], c["ip6"]) for c in shown["candidates"]]
+        == [("aa:bb:cc:dd:ee:01", "10.1.0.5", ["2001:db8:1::10"]), ("aa:bb:cc:dd:ee:03", "", ["2001:db8:2::30"])]
+        and shown["v6"]["unread"] == ""
+        and shown["wake_needs_pair"] == x.WAKE_NEEDS_PAIR,
+        f"index: with IPv6 on an admin's picker is ONE entry for a host of both families, and the card's rows are passed (got {shown['candidates']})",
+    )
+    asked6.clear()
+    sys.modules["flask_login"].current_user.role = "viewer"
+    shown = x.index()
+    check(shown["v6"] is None and asked6 == [], "index: a viewer's page asks kea-dhcp6 nothing and has no card")
+    sys.modules["flask_login"].current_user.role = "admin"
+    state6["on"] = False
+    shown = x.index()
+    check(
+        shown["v6"] is None and asked6 == [] and all("ip6" not in c for c in shown["candidates"]),
+        "index: with IPv6 off the picker is the list of 1.3.1 and nothing of kea-dhcp6 is asked",
+    )
+
+    # the template: the card exists only when `v6` is passed, a row that cannot be woken has no Wake form, a DUID row says why
+    card = {
+        "wakeable": [
+            dict(by_mac["aa:bb:cc:dd:ee:01"], can_wake=True),
+            dict(by_mac["aa:bb:cc:dd:ee:03"], can_wake=False),
+        ],
+        "not_wakeable": not_wakeable,
+        "unread": "",
+    }
+    page6 = _render(_tpl, ipv6_enabled=True, v6=card, wake_needs_pair=x.WAKE_NEEDS_PAIR, candidates_unread="")
+    check(
+        page6.count('data-wol-card="kea-dhcp6"') == 1
+        and page6.count('data-wol-row6="wakeable"') == 2
+        and page6.count('data-wol-row6="not-wakeable"') == 3
+        and page6.count('data-confirm="Send a wake packet to nas?"') == 1
+        and page6.count("/x/wol.wake_from_row") == 1
+        and x.WAKE_NEEDS_PAIR in page6
+        and "Not wakeable. " + x.NOT_WAKEABLE_DUID in page6,
+        "index.html: the kea-dhcp6 card lists both kinds of row; only a row the caller can wake has the Wake form, and a DUID row says why not",
+    )
+    unread_page = _render(
+        _tpl,
+        ipv6_enabled=True,
+        v6={"wakeable": [], "not_wakeable": [], "unread": "kea-dhcp6 <b>away</b>."},
+        candidates_unread="",
+    )
+    none_page = _render(
+        _tpl, ipv6_enabled=True, v6={"wakeable": [], "not_wakeable": [], "unread": ""}, candidates_unread=""
+    )
+    check(
+        'data-wol-note="candidates6-unread"' in unread_page
+        and "kea-dhcp6 &lt;b&gt;away&lt;/b&gt;." in unread_page
+        and "candidates6-none" not in unread_page
+        and 'data-wol-note="candidates6-none"' in none_page
+        and "candidates6-unread" not in none_page,
+        "index.html: a read that failed prints its sentence, escaped, and never 'no reservation'; an answer of none says none",
+    )
+    viewer_page = _render(_tpl, ipv6_enabled=True, v6=None, is_admin=False, candidates_unread="")
+    check(
+        'data-wol-note="layer2"' in viewer_page and 'data-wol-card="kea-dhcp6"' not in viewer_page,
+        "index.html: with IPv6 on a viewer's page says a wake is a layer 2 broadcast and has no kea-dhcp6 card",
+    )
+    for label, ctx in (
+        ("no v6 passed", {}),
+        ("v6 None", {"v6": None}),
+        ("the card's rows passed all the same", {"v6": card, "wake_needs_pair": x.WAKE_NEEDS_PAIR}),
+    ):
+        off_page = _render(_tpl, candidates_unread="", **ctx)
+        check(
+            "kea-dhcp6" not in off_page
+            and "data-wol-row6" not in off_page
+            and 'data-wol-note="layer2"' not in off_page
+            and "wol-card-head" not in off_page,
+            f"index.html: with IPv6 off in Jen ({label}) the page has no kea-dhcp6 card, no IPv6 sentence and no style of them",
+        )
+
+    # the save: an IPv6 address typed in the IP field is not kept, and with IPv6 on the save says so
+    flashed6 = []
+    x.flash = lambda msg, cat="message": flashed6.append((cat, msg))
+    x.redirect = lambda where: "redirect"
+    x.url_for = lambda *a, **k: "/"
+    saved6 = []
+    x._get_db = lambda: types.SimpleNamespace(commit=lambda: None, rollback=lambda: None, close=lambda: None)
+    x._save_favorite = lambda db, mac, ip, label, secureon: saved6.append((mac, ip, label)) or ("ok", None)
+    x._audit = lambda *a, **k: None
+    for on, typed, kept, told in (
+        (True, "2001:db8:1::10", "", True),
+        (True, "fe80::1%eth0", "", True),
+        (True, "10.1.0.5", "10.1.0.5", False),
+        (False, "2001:db8:1::10", "2001:db8:1::10"[:15], False),
+    ):
+        state6["on"] = on
+        flashed6.clear()
+        saved6.clear()
+        x.request = types.SimpleNamespace(
+            form={"mac": "aa:bb:cc:dd:ee:01", "ip": typed, "label": "nas", "secureon": ""}
+        )
+        x.add_favorite()
+        check(
+            len(saved6) == 1 and saved6[0][1] == kept and (("info", x.IPV6_NOT_KEPT) in flashed6) == told,
+            f"add_favorite (1.4.0): IPv6 {'on' if on else 'off'}, {typed!r} typed: saved with {saved6 and saved6[0][1]!r}, told {told} (got {flashed6})",
+        )
+    state6["on"] = False
+
+    manifest = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    check(
+        manifest["version"] == "1.4.0"
+        and manifest["requires_jen"] == "7.4.0"
+        and [m["version"] for m in manifest["db_migrations"]] == [1, 2],
+        f"manifest: 1.4.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds no migration (got {manifest['version']}, {manifest['requires_jen']})",
+    )
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")

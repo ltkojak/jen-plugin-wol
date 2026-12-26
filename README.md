@@ -2,7 +2,7 @@
 
 Wake-on-LAN from any Lease, Reservation, or Device row in [Jen](https://github.com/ltkojak/jen-kea), plus a list of saved hosts for the ones you wake often — the first plugin built on Jen's row actions.
 
-> **IPv4 only.** A wake target is identified by its IPv4-side subnet for broadcast purposes. This isn't a bug or a gap to report — it's a deliberate scope decision, the same one every other bundled plugin makes.
+> **IPv6 (1.4.0, Jen 7.4.0).** Wake-on-LAN is a layer 2 broadcast: the magic packet carries the hardware address of the device, and it is the same packet whatever addresses the device has. So nothing about the wake is IPv6 and no IPv6 packet is sent. With IPv6 on in Jen, the Wake page also lists the hosts kea-dhcp6 holds a reservation for: one reserved by hardware address can be woken from its row, and one reserved by DUID is listed as not wakeable with the reason (a magic packet needs the hardware address, and a DUID is not one). A device Jen knows by both families is one entry. A host only kea-dhcp6 knows is woken on the IPv4 subnet its IPv6 subnet is paired with; with no pair it is for accounts that see every subnet, and the packet goes out on Jen's own network only. With IPv6 off in Jen the plugin is what 1.3.1 was.
 
 ## Requirements
 

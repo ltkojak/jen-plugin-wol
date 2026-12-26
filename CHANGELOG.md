@@ -1,5 +1,23 @@
 # Wake & Actions Plugin — Changelog
 
+## [1.4.0] - 2026-12-25
+
+Wake & Actions lists what kea-dhcp6 knows and says plainly what a wake is. It needs Jen 7.4.0 (`requires_jen`), where a plugin can read kea-dhcp6's reservations; `plugin_api` (3) is unchanged and there is no migration. With IPv6 off in Jen nothing changes: the page is byte for byte the page of 1.3.1 and kea-dhcp6 is never asked.
+
+### Added: the hosts kea-dhcp6 knows, as wake candidates
+
+Wake-on-LAN is a layer 2 broadcast. The magic packet carries the hardware address of the device, and it is the same packet whatever addresses the device has, so there is nothing to add to the packet for IPv6 and no IPv6 packet is sent. The page used to say only that the plugin "targets IPv4 addresses only", which read as if a device with IPv6 addresses could not be woken. It now says what is true.
+
+With IPv6 on in Jen, the Wake page shows a card, "Known from kea-dhcp6", for administrators. A reservation made by hardware address is a wake candidate: its row has a Wake button, its reserved addresses and delegated prefixes in their compressed form, and the Investigate link. A reservation made by DUID (or by a circuit id, client id or flex id) is listed too, as not wakeable, with the reason: a magic packet needs the hardware address, and a DUID is not one. A hardware address reserved in more than one IPv6 subnet is one row, and a device Jen knows by both families is one entry in the Save Host picker, with its IPv4 address and its IPv6 addresses together.
+
+### Added: a host only kea-dhcp6 knows is woken on the paired IPv4 subnet
+
+The subnet of a wake is the one the MAC is in, never a value in the request. For a MAC that Jen knows only from an IPv6 reservation, that is now the IPv4 subnet its IPv6 subnet is paired with: the packet goes to that subnet's broadcast address, and an account restricted to that IPv4 subnet may send it. An IPv6 subnet with no pair gives no subnet, so the host is for accounts that see every subnet and the packet goes out on Jen's own network only; the row says so for an account that cannot send it. The list itself is scoped by the IPv6 subnet of each reservation.
+
+### Fixed: an IPv6 address typed for a saved host is no longer cut to fifteen characters in silence
+
+The optional address of a saved host is an IPv4 address (the column holds fifteen characters). An IPv6 address typed there was cut to its first fifteen characters and then dropped as unreadable, with nothing said. With IPv6 on, the host is saved without it and the page says the address was not kept and that the wake does not use it.
+
 ## [1.3.1] - 2026-12-19
 
 The Save Host picker says why it is empty when Jen could not read Kea's reservations (BV12). `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged, and there is no migration.

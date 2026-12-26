@@ -30,6 +30,21 @@ One wake packet per MAC per 5 seconds — a module-level
 route before sending. Jen runs single-process (ARCHITECTURE §6), so
 this in-memory limiter is correct without any cross-process
 coordination.
+
+IPv6 (v1.4.0)
+─────────────
+Wake-on-LAN is a layer 2 broadcast: the magic packet carries the hardware
+address and is the same packet whatever addresses the device has. Nothing
+about the packet or where it is sent changes in 1.4.0, and no IPv6 multicast
+wake exists here. What changes, and only while IPv6 is on in Jen: the hosts
+kea-dhcp6 has a reservation for are listed as wake candidates when the
+reservation carries a hardware address, and listed as not wakeable, with the
+reason, when it identifies the client by DUID (a DUID is not a hardware
+address). A host known from both families by one hardware address is ONE
+candidate. A hardware address Jen knows only from kea-dhcp6 is woken on the
+IPv4 subnet its IPv6 subnet is paired with (`_current_subnet_for_mac`); with
+no pair it has no subnet, which is for accounts that can see every subnet.
+With IPv6 off none of this is read and the page is the page of 1.3.1.
 """
 
 import ipaddress
@@ -194,6 +209,121 @@ def prune_rate_map(last_sent, now, keep_s=60):
     return {mac: at for mac, at in last_sent.items() if (now - at) < keep_s}
 
 
+# ── Pure: the hosts kea-dhcp6 knows, as wake candidates (v1.4.0) ────────────────
+
+_IDENT_KINDS = ("hardware address", "DUID", "circuit-id", "client-id", "flex-id")  # the order of Kea's identifier types
+NOT_WAKEABLE_DUID = "Reserved by DUID. A magic packet needs the hardware address, and a DUID is not one."
+NOT_WAKEABLE_NO_MAC = "A magic packet needs the hardware address, and this reservation does not carry one."
+WAKE_NEEDS_PAIR = "Its IPv6 subnet is paired with no IPv4 subnet you can wake on."
+
+
+def compress6(text):
+    """Pure: an IPv6 address, or a prefix with its length, in the compressed spelling; any text that is neither comes back as it is."""
+    text = str(text or "").strip()
+    try:
+        if "/" in text:
+            return str(ipaddress.IPv6Network(text, strict=False))
+        return str(ipaddress.IPv6Address(text))
+    except ValueError:
+        return text
+
+
+def _colons(hexed):
+    hexed = str(hexed or "").lower()
+    return ":".join(hexed[i : i + 2] for i in range(0, len(hexed), 2))
+
+
+def ipv6_wake_rows(reservations, subnet6_map, can6):
+    """Pure: `(wakeable, not_wakeable)` from kea-dhcp6's reservations (the rows of `jen.plugin_api.reservations6`).
+
+    A reservation is judged on its OWN IPv6 subnet with the caller's predicate `can6` before anything of it is used; one the caller
+    may not see contributes nothing, not even to a row of a hardware address they can see elsewhere. A reservation by hardware
+    address (six bytes) is a wake candidate; one hardware address reserved in several subnets is ONE row carrying every address
+    and subnet the caller may see. Any other identifier (a DUID, mostly) is listed as not wakeable with the reason: the magic
+    packet is built from the hardware address and kea-dhcp6's reservation does not hold one. Addresses and prefixes are
+    compressed. Nothing here sends anything."""
+    wakeable = {}
+    not_wakeable = []
+    for row in reservations or ():
+        sid = row.get("subnet_id")
+        if not can6(sid):
+            continue
+        info = subnet6_map.get(sid) or {}
+        name = info.get("name") or (f"IPv6 subnet {sid}" if sid is not None else "")
+        addresses = [compress6(a) for a in (row.get("addresses") or ())] + [
+            compress6(p) for p in (row.get("prefixes") or ())
+        ]
+        hexed = str(row.get("ident_hex") or "").lower()
+        kind = row.get("ident_type")
+        if kind == 0 and len(hexed) == 12:
+            mac = _colons(hexed)
+            entry = wakeable.setdefault(
+                mac,
+                {"mac": mac, "label": "", "addresses": [], "subnets": [], "subnet6_ids": [], "paired_subnet4_ids": []},
+            )
+            entry["label"] = entry["label"] or (row.get("hostname") or "")
+            entry["addresses"] += [a for a in addresses if a not in entry["addresses"]]
+            if name and name not in entry["subnets"]:
+                entry["subnets"].append(name)
+            if sid is not None and sid not in entry["subnet6_ids"]:
+                entry["subnet6_ids"].append(sid)
+                entry["paired_subnet4_ids"].append(info.get("paired_subnet4_id"))
+            continue
+        kind_name = _IDENT_KINDS[kind] if isinstance(kind, int) and 0 <= kind < len(_IDENT_KINDS) else "identifier"
+        not_wakeable.append(
+            {
+                "identifier": _colons(hexed),
+                "kind": kind_name,
+                "label": row.get("hostname") or "",
+                "addresses": addresses,
+                "subnet": name,
+                "reason": NOT_WAKEABLE_DUID if kind == 1 else NOT_WAKEABLE_NO_MAC,
+            }
+        )
+    rows = sorted(wakeable.values(), key=lambda r: (r["label"].lower(), r["mac"]))
+    not_wakeable.sort(key=lambda r: (r["label"].lower(), r["identifier"]))
+    return rows, not_wakeable
+
+
+def merge_candidates(candidates4, wakeable6):
+    """Pure: the Save Host picker's list from both families. A hardware address known from both is ONE candidate: the IPv4 entry
+    (its address and label, as 1.3.1 offered it) with the IPv6 addresses beside it in `ip6`. A hardware address only kea-dhcp6
+    knows is offered with an empty `ip`: the saved host keeps an IPv4 address or none."""
+    out = [dict(c, ip6=[]) for c in candidates4]
+    by_mac = {}
+    for c in out:
+        by_mac.setdefault(c["mac"], c)
+    for row in wakeable6:
+        seen = by_mac.get(row["mac"])
+        if seen is not None:
+            seen["ip6"] = list(row["addresses"])
+            continue
+        entry = {"mac": row["mac"], "ip": "", "label": row["label"], "subnet_id": None, "ip6": list(row["addresses"])}
+        by_mac[row["mac"]] = entry
+        out.append(entry)
+    return out
+
+
+def paired_wake_subnet(mac, reservations, subnet6_map):
+    """Pure: the IPv4 subnet a hardware address only kea-dhcp6 knows is woken on - the one its reservation's IPv6 subnet is
+    PAIRED with (the operator's own statement that the two are one link), or None: no reservation by that hardware address, or
+    none whose subnet has a pair. Where several reservations pair it differently, the lowest IPv6 subnet id decides, so the answer
+    does not depend on the order kea-dhcp6 listed them in."""
+    want = str(mac or "").replace(":", "").replace("-", "").lower()
+    found = []
+    for row in reservations or ():
+        if (
+            row.get("ident_type") != 0
+            or str(row.get("ident_hex") or "").lower() != want
+            or row.get("subnet_id") is None
+        ):
+            continue
+        paired = (subnet6_map.get(row["subnet_id"]) or {}).get("paired_subnet4_id")
+        if paired is not None:
+            found.append((row["subnet_id"], paired))
+    return min(found)[1] if found else None
+
+
 # ── DB helpers (same shape as every other bundled plugin) ──────────────────────
 
 
@@ -207,6 +337,37 @@ def _reservations4():
     from jen.plugin_api import reservations4
 
     return reservations4()
+
+
+def _ipv6_on():
+    """(1.4.0) Is IPv6 on in Jen? The one question this plugin asks before it reads anything of kea-dhcp6. Jen's own answer fails
+    closed (off) when the setting cannot be read."""
+    from jen.plugin_api import ipv6_enabled
+
+    return bool(ipv6_enabled())
+
+
+def _reservations6():
+    from jen.plugin_api import reservations6
+
+    return reservations6()
+
+
+def _subnet6_map():
+    from jen.plugin_api import subnet6_map
+
+    return subnet6_map()
+
+
+def _can6(subnet6_id):
+    """(1.4.0) May the session user see something in IPv6 subnet `subnet6_id`? Jen's own rule (`can_access_subnet6`: the pair, or the
+    IPv6 subnet given to the account by its own id). A reservation with no subnet (kea-dhcp6's global ones) is for accounts that can
+    see every subnet, as an IPv4 one is."""
+    if subnet6_id is None:
+        return _can(None)
+    from jen.plugin_api import can_access_subnet6
+
+    return bool(can_access_subnet6(subnet6_id))
 
 
 def _subnet_map():
@@ -252,7 +413,24 @@ def _current_subnet_for_mac(mac):
     used to carry a private lookup (lease, then reservation only)."""
     from jen.plugin_api import client_subnet_for_mac
 
-    return client_subnet_for_mac(mac)
+    subnet_id = client_subnet_for_mac(mac)
+    if subnet_id is not None:
+        return subnet_id
+    return _paired_subnet_for_mac6(mac)
+
+
+def _paired_subnet_for_mac6(mac):
+    """(1.4.0) For a hardware address Jen's IPv4 side does not know: the IPv4 subnet its kea-dhcp6 reservation's subnet is paired
+    with (`paired_wake_subnet`), asked only while IPv6 is on in Jen. None with IPv6 off (nothing is read), with no such
+    reservation, with no pair, and when kea-dhcp6 could not be asked: "no attributable subnet", which every caller already
+    treats as for accounts that can see every subnet. It never widens: the caller still needs the subnet it answers."""
+    try:
+        if not _ipv6_on():
+            return None
+        return paired_wake_subnet(mac, _reservations6(), _subnet6_map())
+    except Exception as e:
+        logger.warning(f"Wake & Actions: could not ask kea-dhcp6 where {mac} is: {type(e).__name__}")
+        return None
 
 
 class _LookupFailed(Exception):
@@ -642,6 +820,39 @@ def _candidate_hosts():
     return _candidates()[0]
 
 
+def unread_sentence6(error):
+    """(1.4.0) `unread_sentence` for kea-dhcp6's reservations: the store's own sentence when the error carries one, never the
+    exception's text."""
+    said = getattr(error, "sentence", None)
+    said = " ".join(said.split())[:400] if isinstance(said, str) else ""
+    if not said:
+        said = "Jen could not read kea-dhcp6's reservations; the details are in Jen's log."
+    if said[-1] not in ".!?":
+        said += "."
+    return said + " The hosts kea-dhcp6 knows are not listed. A hardware address can still be typed."
+
+
+def _candidates6():
+    """(1.4.0) `None` while IPv6 is off in Jen (nothing of kea-dhcp6 is asked), else `{"wakeable", "not_wakeable", "unread"}`:
+    the rows of `ipv6_wake_rows` for the caller, each wakeable one marked `can_wake` (the caller may wake on the IPv4 subnet the
+    wake would be judged on: where the hardware address is by Jen's own precedence, else the pair), and the sentence that says
+    why the list is missing when kea-dhcp6's reservations could not be read."""
+    if not _ipv6_on():
+        return None
+    try:
+        wakeable, not_wakeable = ipv6_wake_rows(_reservations6(), _subnet6_map(), _can6)
+    except Exception as e:
+        logger.warning(f"Wake & Actions: kea-dhcp6's reservations could not be read: {type(e).__name__}")
+        return {"wakeable": [], "not_wakeable": [], "unread": unread_sentence6(e)}
+    for row in wakeable:
+        try:
+            row["can_wake"] = bool(_can(_current_subnet_for_mac(row["mac"])))
+        except Exception as e:
+            logger.warning(f"Wake & Actions: could not work out where {row['mac']} is: {type(e).__name__}")
+            row["can_wake"] = False
+    return {"wakeable": wakeable, "not_wakeable": not_wakeable, "unread": ""}
+
+
 LOOKUP_REFUSAL = "Could not check the existing record — nothing was changed."
 # v1.1.5 - an existing favorite the caller may not see says only that it is not theirs to change: 1.1.4 answered "That MAC is not
 # on a subnet you can access" for a MAC the caller CAN see that merely has a hidden favorite - a false sentence, and a way to learn
@@ -649,6 +860,11 @@ LOOKUP_REFUSAL = "Could not check the existing record — nothing was changed."
 NOT_YOURS = "That saved host is not yours to change."
 MAC_NOT_YOURS = "That MAC is not on a subnet you can access."
 CHANGED_UNDERFOOT = "That saved host changed while you were saving it — nothing was changed. Try again."
+# (1.4.0) said after a save whose IP field held an IPv6 address
+IPV6_NOT_KEPT = (
+    "The IPv6 address was not kept with the saved host: a saved host keeps an IPv4 address or none, and a wake uses the "
+    "hardware address only."
+)
 
 
 def _save_favorite(db, mac, ip, label, secureon, on_write=None):
@@ -746,12 +962,19 @@ def index():
         r["now_in"] = _where_now(r["mac"], sid, subnet_map)
         r["has_secureon"] = bool(r.get("secureon"))
     candidates, candidates_unread = _candidates() if admin else ([], "")
+    # (1.4.0) the hosts kea-dhcp6 knows, for the people who can wake, and only while IPv6 is on in Jen: with it off `v6` is None,
+    # nothing of kea-dhcp6 is asked and the page is the page of 1.3.1.
+    v6 = _candidates6() if admin else None
+    if v6 is not None:
+        candidates = merge_candidates(candidates, v6["wakeable"])
     return render_template(
         "wol/index.html",
         rows=rows,
         candidates=candidates,
         candidates_unread=candidates_unread,
         is_admin=admin,
+        v6=v6,
+        wake_needs_pair=WAKE_NEEDS_PAIR,
     )
 
 
@@ -763,7 +986,16 @@ def add_favorite():
     if not mac:
         flash("Invalid MAC address.", "error")
         return redirect(url_for("wol.index"))
-    ip = request.form.get("ip", "").strip()[:15]
+    ip = request.form.get("ip", "").strip()
+    # (1.4.0) the saved host keeps an IPv4 address or none (`wol_hosts.ip`, and the wake never uses it). 1.3.1 cut the field to 15
+    # characters and then dropped what did not parse, so an IPv6 address typed here vanished without a word. It is still not
+    # kept; while IPv6 is on in Jen the save says so (with it off the route is the route of 1.3.1).
+    ip_is_v6 = False
+    try:
+        ip_is_v6 = bool(ip) and ipaddress.ip_address(ip.split("%", 1)[0]).version == 6 and _ipv6_on()
+    except ValueError:
+        ip_is_v6 = False
+    ip = "" if ip_is_v6 else ip[:15]
     label = request.form.get("label", "").strip()[:100]
 
     # v1.0.3 - "Add Favorite" for a MAC that already has one used to judge access on the MAC's
@@ -803,6 +1035,8 @@ def add_favorite():
             return redirect(url_for("wol.index"))
         db.commit()
         flash(f"{label or mac} added to saved hosts.", "success")
+        if ip_is_v6:
+            flash(IPV6_NOT_KEPT, "info")
         _audit("WOL_ADD_FAVORITE", mac, f"label={label}")
     except _LookupFailed as e:
         logger.error(f"Wake & Actions: could not check for an existing favorite: {e}")
